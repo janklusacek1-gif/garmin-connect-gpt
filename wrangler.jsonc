@@ -1,28 +1,57 @@
+
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "garmin-connect-gpt",
   "main": "src/index.ts",
   "compatibility_date": "2026-10-20",
-  // global_fetch_strictly_public is required by the OAuth provider to fetch
-  // Client ID Metadata Documents safely.
-  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
-  // Public URL: https://garmin-connect-gpt.<subdomain>.workers.dev
+
+  // Required by the OAuth provider.
+  "compatibility_flags": [
+    "nodejs_compat",
+    "global_fetch_strictly_public"
+  ],
+
+  // Public Worker URL.
   "workers_dev": true,
   "preview_urls": false,
-  "observability": { "enabled": true },
-  // OAuth clients, grants and tokens, plus the cached Garmin bearer token.
-  "kv_namespaces": [{ "binding": "OAUTH_KV" }],
+
+  // Disabled to minimize logging of sensitive data.
+  "observability": {
+    "enabled": false
+  },
+
+  // OAuth clients, grants, tokens and Garmin bearer token.
+  "kv_namespaces": [
+    {
+      "binding": "OAUTH_KV"
+    }
+  ],
+
+  // Garmin region and local timezone.
   "vars": {
     "GARMIN_REGION": "global",
     "TIMEZONE": "Europe/Prague"
   },
-  // ACCESS_AUD: audience tag of the Cloudflare Access application that
-  // protects /authorize.
+
+  // Required security configuration.
+  // GARMIN_API_KEY: Garmin Personal API authentication.
+  // ACCESS_AUD: Cloudflare Access audience for /authorize.
+  // GPT_API_KEY: ChatGPT REST API authentication.
   "secrets": {
-    "required": ["GARMIN_API_KEY", "ACCESS_AUD"]
+    "required": [
+      "GARMIN_API_KEY",
+      "ACCESS_AUD",
+      "GPT_API_KEY"
+    ]
   },
+
   // Local development identity.
   "access": {
-    "dev": { "aud": "local-dev", "identity": { "email": "owner@example.com" } }
+    "dev": {
+      "aud": "local-dev",
+      "identity": {
+        "email": "owner@example.com"
+      }
+    }
   }
 }
