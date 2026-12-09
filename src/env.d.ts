@@ -2,10 +2,14 @@
 interface Env {
   /** Injected by OAuthProvider into the default handler. */
   OAUTH_PROVIDER: import("@cloudflare/workers-oauth-provider").OAuthHelpers;
+
+  /** Authentication key for ChatGPT REST API. */
+  GPT_API_KEY: string;
 }
 
 declare namespace Cloudflare {
   interface Env {
     OAUTH_PROVIDER: import("@cloudflare/workers-oauth-provider").OAuthHelpers;
+    GPT_API_KEY: string;
   }
 }
