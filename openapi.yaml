@@ -1,0 +1,197 @@
+
+openapi: 3.1.0
+
+info:
+  title: Garmin Connect GPT
+  description: >
+    Secure read-only access to personal Garmin Connect
+    training and activity data.
+  version: 0.1.0
+
+servers:
+  - url: https://garmin-connect-gpt.YOUR-SUBDOMAIN.workers.dev
+    description: Cloudflare Worker
+
+security:
+  - bearerAuth: []
+
+paths:
+  /api/health:
+    get:
+      operationId: checkGarminConnection
+      summary: Check API availability
+      description: >
+        Verify server availability and authentication.
+        Does not verify the connection to Garmin itself.
+      x-openai-isConsequential: false
+      responses:
+        "200":
+          description: Server is available
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                  service:
+                    type: string
+                  version:
+                    type: string
+                  timezone:
+                    type: string
+        "401":
+          description: Unauthorized
+        "503":
+          description: Service unavailable
+
+  /api/activities:
+    get:
+      operationId: getGarminActivities
+      summary: Get Garmin training activities
+      description: >
+        Retrieve recorded Garmin activities, including
+        running, cycling, swimming and other sports.
+        Distance is in metres, duration in seconds,
+        speed in metres per second, heart rate in bpm,
+        power in watts and elevation in metres.
+        Use pagination when more activities are available.
+      x-openai-isConsequential: false
+      parameters:
+        - name: startDate
+          in: query
+          required: false
+          description: Earliest activity date, inclusive
+          schema:
+            type: string
+            format: date
+
+        - name: endDate
+          in: query
+          required: false
+          description: Latest activity date, inclusive
+          schema:
+            type: string
+            format: date
+
+        - name: activityType
+          in: query
+          required: false
+          description: >
+            Activity type, for example running,
+            cycling, swimming, walking or hiking.
+          schema:
+            type: string
+
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+
+        - name: start
+          in: query
+          required: false
+          description: Pagination offset
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 10000
+            default: 0
+
+      responses:
+        "200":
+          description: Garmin activities
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count:
+                    type: integer
+                  start:
+                    type: integer
+                  limit:
+                    type: integer
+                  hasMore:
+                    type: boolean
+                  units:
+                    type: object
+                    additionalProperties:
+                      type: string
+                  activities:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        activityId:
+                          type: integer
+                        activityType:
+                          type: string
+                        startTimeLocal:
+                          type: string
+                        distance:
+                          type: number
+                        duration:
+                          type: number
+                        movingDuration:
+                          type: number
+                        elapsedDuration:
+                          type: number
+                        elevationGain:
+                          type: number
+                        averageSpeed:
+                          type: number
+                        averageHR:
+                          type: number
+                        maxHR:
+                          type: number
+                        avgPower:
+                          type: number
+                        normPower:
+                          type: number
+                        calories:
+                          type: number
+                        activityTrainingLoad:
+                          type: number
+                        aerobicTrainingEffect:
+                          type: number
+                        anaerobicTrainingEffect:
+                          type: number
+                        trainingEffectLabel:
+                          type: string
+                        lapCount:
+                          type: integer
+                        hrTimeInZone_1:
+                          type: number
+                        hrTimeInZone_2:
+                          type: number
+                        hrTimeInZone_3:
+                          type: number
+                        hrTimeInZone_4:
+                          type: number
+                        hrTimeInZone_5:
+                          type: number
+
+        "400":
+          description: Invalid parameters
+        "401":
+          description: Unauthorized
+        "429":
+          description: Rate limit exceeded
+        "500":
+          description: Internal server error
+        "502":
+          description: Garmin API error
+        "503":
+          description: Service unavailable
+
+components:
+  schemas: {}
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
