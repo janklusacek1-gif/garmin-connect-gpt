@@ -27,6 +27,42 @@
     }
   ],
 
+  // Rate limiting for public API endpoints.
+  "ratelimits": [
+    {
+      "name": "RATE_LIMIT_REST",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 30,
+        "period": 60
+      }
+    },
+    {
+      "name": "RATE_LIMIT_MCP",
+      "namespace_id": "1002",
+      "simple": {
+        "limit": 60,
+        "period": 60
+      }
+    },
+    {
+      "name": "RATE_LIMIT_TOKEN",
+      "namespace_id": "1003",
+      "simple": {
+        "limit": 10,
+        "period": 60
+      }
+    },
+    {
+      "name": "RATE_LIMIT_REGISTER",
+      "namespace_id": "1004",
+      "simple": {
+        "limit": 5,
+        "period": 60
+      }
+    }
+  ],
+
   // Garmin region and local timezone.
   "vars": {
     "GARMIN_REGION": "global",
