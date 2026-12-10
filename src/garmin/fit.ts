@@ -207,13 +207,7 @@ export function unzipActivity(
     );
   }
 
-  if (files.length === 0) {
-    throw new GarminApiError(
-      "Activity archive contains no FIT files.",
-      502,
-    );
-  }
-
+  // A ZIP without FIT entries is handled by the calling tool.
   return files;
 }
 
