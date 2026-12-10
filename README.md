@@ -339,3 +339,8 @@ The client opens `/authorize` in your browser: sign in with the code Access emai
 ## License
 
 [MIT](LICENSE) © Iván Barcia
+
+## Deployment
+
+Security-hardened Cloudflare Worker with automated
+type checking and tests before deployment.
