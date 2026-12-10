@@ -1,44 +1,166 @@
+
 import { z } from "zod";
 import { decodeFit, unzipActivity } from "../../garmin/fit";
-import { type ToolContext, READ_ONLY, date, dateRange, fetchInWindows, resolveRange } from "../context";
+import {
+  type ToolContext,
+  READ_ONLY,
+  date,
+  dateRange,
+  fetchInWindows,
+  resolveRange,
+} from "../context";
 import { error, jsonResult, safely } from "../result";
 import { activityTotals } from "../summaries";
 
 const PAGE_SIZE = 100;
-/** Upper bound for groupBy, which pages through every match: ten requests. */
 const MAX_GROUPED_ACTIVITIES = 1000;
-
-/** Social and display fields that only add noise for the model. */
-const ACTIVITY_NOISE = [
-  "ownerProfileImageUrlSmall",
-  "ownerProfileImageUrlMedium",
-  "ownerProfileImageUrlLarge",
-  "ownerDisplayName",
-  "ownerFullName",
-  "activityLikeDisplayNames",
-  "activityLikeFullNames",
-  "activityLikeProfileImageUrls",
-  "likedByUser",
-  "commentedByUser",
-  "requestorRelationship",
-  "numberOfActivityLikes",
-  "numberOfActivityComments",
-];
+const MAX_PAGE_OFFSET = 10_000;
+const MAX_FILTER_LENGTH = 64;
+const MAX_SEARCH_LENGTH = 200;
+const MAX_FILTER_ITEMS = 20;
+const MAX_DATA_DEPTH = 64;
 
 type Activity = Record<string, unknown>;
 
-const typeKey = (value: unknown) => (value as { typeKey?: string } | undefined)?.typeKey;
+/**
+ * Identify personal, location, social
+ * and device-identification fields.
+ */
+function isSensitiveKey(key: string): boolean {
+  const normalized = key
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .toLowerCase();
 
-/** The fields that answer most questions about a list of activities (~0.5 KB instead of ~3 KB each). */
-function summarizeActivity(activity: Activity): Activity {
-  const pick = (...keys: string[]) => Object.fromEntries(keys.map((key) => [key, activity[key]]));
+  return (
+    normalized === "proto" ||
+    normalized === "constructor" ||
+    normalized === "prototype" ||
+    normalized === "lat" ||
+    normalized === "lon" ||
+    normalized === "lng" ||
+    normalized.endsWith("lat") ||
+    normalized.endsWith("long") ||
+    normalized.endsWith("lon") ||
+    normalized.includes("latitude") ||
+    normalized.includes("longitude") ||
+    normalized.includes("coordinates") ||
+    normalized.includes("location") ||
+    normalized.includes("gpsposition") ||
+    normalized.includes("polyline") ||
+    normalized.includes("mapimage") ||
+    normalized.includes("routepoints") ||
+    normalized.includes("address") ||
+    normalized.includes("email") ||
+    normalized.includes("phone") ||
+    normalized.includes("serialnumber") ||
+    normalized.includes("deviceid") ||
+    normalized.includes("userid") ||
+    normalized.includes("profileid") ||
+    normalized.includes("globalid") ||
+    normalized.includes("macaddress") ||
+    normalized.includes("bluetoothaddress") ||
+    normalized.includes("antdevice") ||
+    normalized.includes("displayname") ||
+    normalized.includes("fullname") ||
+    normalized.includes("profilename") ||
+    normalized.includes("profileimage") ||
+    normalized.startsWith("owner") ||
+    normalized.startsWith("activitylike") ||
+    normalized === "likedbyuser" ||
+    normalized === "commentedbyuser" ||
+    normalized === "requestorrelationship" ||
+    normalized === "numberofactivitylikes" ||
+    normalized === "numberofactivitycomments" ||
+    normalized === "activityname" ||
+    normalized === "description" ||
+    normalized === "notes"
+  );
+}
+
+/**
+ * Recursively remove unnecessary personal data.
+ */
+function sanitizeActivityData(
+  value: unknown,
+  depth = 0,
+): unknown {
+  if (depth > MAX_DATA_DEPTH) {
+    return undefined;
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      sanitizeActivityData(item, depth + 1),
+    );
+  }
+
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    value instanceof Date
+  ) {
+    return value;
+  }
+
+  const result: Activity = Object.create(null);
+
+  for (const [key, item] of Object.entries(value)) {
+    if (isSensitiveKey(key)) continue;
+
+    result[key] = sanitizeActivityData(
+      item,
+      depth + 1,
+    );
+  }
+
+  return result;
+}
+
+/** Validate Garmin filter keys. */
+const filterKey = z
+  .string()
+  .min(1)
+  .max(MAX_FILTER_LENGTH)
+  .regex(/^[a-zA-Z0-9_]+$/);
+
+const typeKey = (
+  value: unknown,
+): string | undefined => {
+  if (typeof value === "string") {
+    return value;
+  }
+
+  if (value && typeof value === "object") {
+    const key = (value as Activity).typeKey;
+
+    if (typeof key === "string") {
+      return key;
+    }
+  }
+
+  return undefined;
+};
+
+/**
+ * Compact activity summary.
+ * No activity names, locations or personal identifiers.
+ */
+function summarizeActivity(
+  activity: Activity,
+): Activity {
+  const pick = (...keys: string[]) =>
+    Object.fromEntries(
+      keys.map((key) => [key, activity[key]]),
+    );
+
   return {
-    ...pick("activityId", "activityName"),
+    ...pick("activityId"),
+
     activityType: typeKey(activity.activityType),
     eventType: typeKey(activity.eventType),
+
     ...pick(
       "startTimeLocal",
-      "locationName",
       "distance",
       "duration",
       "movingDuration",
@@ -65,44 +187,136 @@ function summarizeActivity(activity: Activity): Activity {
   };
 }
 
-const activityId = z.number().int().positive().describe("Garmin activity ID, from garmin_search_activities.");
+const activityId = z
+  .number()
+  .int()
+  .positive()
+  .max(Number.MAX_SAFE_INTEGER)
+  .describe(
+    "Garmin activity ID, from garmin_search_activities.",
+  );
 
-export function registerActivityTools({ server, garmin, today }: ToolContext) {
+export function registerActivityTools({
+  server,
+  garmin,
+  today,
+}: ToolContext) {
   server.registerTool(
     "garmin_search_activities",
     {
       title: "Search activities",
+
       description:
-        "Search the user's recorded activities (runs, rides, swims, strength, hikes…) with filters, newest first by default. For totals (\"km run per month\", \"hours of cycling this year\"), set groupBy: the server pages through every match (up to 1000) and returns, per period and sport (running merges street, trail and treadmill running, and so on; activityTypes lists what was merged) plus an `all` row per period: count, distanceKm, durationHours (timer time: use it for \"hours trained\"), movingHours (excludes standing still, so much lower for strength), ascent, calories, training load and average HR. Sport 'other' holds Track Me recordings and activities without a sport, which are often travel rather than training. Otherwise each result is a compact summary: type, start time, distance (m), duration (s), speed (m/s), heart rate, power, elevation (m), calories, training load and effect, and time in HR zones 1-5 (s). detail=full returns Garmin's complete records (~3 KB each). Activities recorded with Track Me or without a sport usually have type 'other'. Use the activityId with garmin_get_activity or garmin_get_activity_fit for details.",
+        "Search recorded activities with filters, newest first by default. " +
+        "Use groupBy for weekly, monthly or total training summaries. " +
+        "The server processes up to 1000 activities and returns totals per sport and period. " +
+        "Metrics include distance, duration, moving time, ascent, calories, training load and average heart rate. " +
+        "Summary results include activity type, start time, distance in metres, duration in seconds, speed in m/s, heart rate, power, elevation, training effect and time in HR zones. " +
+        "detail=full returns extended activity records with personal and location fields removed. " +
+        "Use activityId with garmin_get_activity or garmin_get_activity_fit for details.",
+
       inputSchema: z.object({
-        startDate: date("Earliest local start date, inclusive").optional(),
-        endDate: date("Latest local start date, inclusive").optional(),
-        activityType: z
-          .string()
+        startDate: date(
+          "Earliest local start date, inclusive",
+        ).optional(),
+
+        endDate: date(
+          "Latest local start date, inclusive",
+        ).optional(),
+
+        activityType: filterKey
           .optional()
           .describe(
-            "Parent activity type key, such as running, cycling, swimming, walking, hiking, fitness_equipment. A parent includes its subtypes (running also returns street_running, trail_running, treadmill_running).",
+            "Parent activity type, such as running, cycling, swimming or walking.",
           ),
-        activitySubType: z
-          .string()
+
+        activitySubType: filterKey
           .optional()
-          .describe("Subtype key within activityType, such as trail_running, treadmill_running, road_biking, lap_swimming."),
-        excludedActivitySubTypes: z.array(z.string()).optional().describe("Subtype keys to exclude."),
+          .describe(
+            "Subtype such as trail_running or treadmill_running.",
+          ),
+
+        excludedActivitySubTypes: z
+          .array(filterKey)
+          .max(MAX_FILTER_ITEMS)
+          .optional()
+          .describe("Subtype keys to exclude."),
+
         eventType: z
-          .enum(["race", "training", "recreation", "fitness", "specialEvent", "uncategorized"])
+          .enum([
+            "race",
+            "training",
+            "recreation",
+            "fitness",
+            "specialEvent",
+            "uncategorized",
+          ])
+          .optional(),
+
+        search: z
+          .string()
+          .max(MAX_SEARCH_LENGTH)
           .optional()
-          .describe("Event classification."),
-        search: z.string().optional().describe("Text to find in activity names and descriptions."),
-        favoritesOnly: z.boolean().optional().describe("true: only favorites; false: only non-favorites."),
-        minDistanceMeters: z.number().int().nonnegative().optional(),
-        maxDistanceMeters: z.number().int().nonnegative().optional(),
-        minDurationSeconds: z.number().int().nonnegative().optional().describe("Timer duration, excluding pauses."),
-        maxDurationSeconds: z.number().int().nonnegative().optional().describe("Timer duration, excluding pauses."),
-        minElapsedSeconds: z.number().int().nonnegative().optional().describe("Elapsed duration, including pauses."),
-        maxElapsedSeconds: z.number().int().nonnegative().optional().describe("Elapsed duration, including pauses."),
-        minElevationGainMeters: z.number().int().nonnegative().optional(),
-        maxElevationGainMeters: z.number().int().nonnegative().optional(),
-        minAvgPowerWatts: z.number().int().nonnegative().optional(),
+          .describe(
+            "Text to find in activity names and descriptions.",
+          ),
+
+        favoritesOnly: z.boolean().optional(),
+
+        minDistanceMeters: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional(),
+
+        maxDistanceMeters: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional(),
+
+        minDurationSeconds: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional(),
+
+        maxDurationSeconds: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional(),
+
+        minElapsedSeconds: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional(),
+
+        maxElapsedSeconds: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional(),
+
+        minElevationGainMeters: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional(),
+
+        maxElevationGainMeters: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional(),
+
+        minAvgPowerWatts: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional(),
+
         boundingBox: z
           .object({
             north: z.number().min(-90).max(90),
@@ -111,103 +325,345 @@ export function registerActivityTools({ server, garmin, today }: ToolContext) {
             west: z.number().min(-180).max(180),
           })
           .optional()
-          .describe("Only activities that start inside this box, in decimal degrees."),
+          .describe(
+            "Filter activities by start area. Coordinates are not returned.",
+          ),
+
         dive: z
           .object({
-            minMaxDepthCm: z.number().int().nonnegative().optional(),
-            maxMaxDepthCm: z.number().int().nonnegative().optional(),
-            minBottomTimeSeconds: z.number().int().nonnegative().optional(),
-            maxBottomTimeSeconds: z.number().int().nonnegative().optional(),
+            minMaxDepthCm: z
+              .number()
+              .int()
+              .nonnegative()
+              .optional(),
+
+            maxMaxDepthCm: z
+              .number()
+              .int()
+              .nonnegative()
+              .optional(),
+
+            minBottomTimeSeconds: z
+              .number()
+              .int()
+              .nonnegative()
+              .optional(),
+
+            maxBottomTimeSeconds: z
+              .number()
+              .int()
+              .nonnegative()
+              .optional(),
+
             decompression: z.boolean().optional(),
           })
-          .optional()
-          .describe("Filters for dive activities."),
+          .optional(),
+
         requiredFields: z
-          .array(z.string())
-          .optional()
-          .describe("Activity fields that must be present, e.g. ['avgPower'] for rides with a power meter."),
+          .array(filterKey)
+          .max(MAX_FILTER_ITEMS)
+          .optional(),
+
         includeChildren: z
           .boolean()
-          .default(false)
-          .describe("Include the individual legs of multisport activities as separate results."),
-        sortBy: z.string().optional().describe("Field to sort by, such as distance or duration. Default: start time."),
-        sortOrder: z.enum(["asc", "desc"]).default("desc"),
-        start: z.number().int().nonnegative().default(0).describe("Zero-based offset for pagination."),
-        limit: z.number().int().min(1).max(100).default(20).describe("Results per page (1-100)."),
+          .default(false),
+
+        sortBy: filterKey.optional(),
+
+        sortOrder: z
+          .enum(["asc", "desc"])
+          .default("desc"),
+
+        start: z
+          .number()
+          .int()
+          .nonnegative()
+          .max(MAX_PAGE_OFFSET)
+          .default(0),
+
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(100)
+          .default(20),
+
         detail: z
           .enum(["summary", "full"])
           .default("summary")
-          .describe("summary: compact rows (100 fit in one call). full: Garmin's complete records, for at most ~30 activities."),
+          .describe(
+            "summary: compact rows. full: extended records with personal and location fields removed.",
+          ),
+
         groupBy: z
           .enum(["week", "month", "total"])
           .optional()
-          .describe("Return totals per ISO week, calendar month or for the whole range instead of activities; start, limit and detail are ignored."),
+          .describe(
+            "Return training totals instead of individual activities.",
+          ),
       }),
-      annotations: { title: "Search activities", ...READ_ONLY },
+
+      annotations: {
+        title: "Search activities",
+        ...READ_ONLY,
+      },
     },
+
     (input) =>
       safely(async () => {
-        const search = (start: number, limit: number) =>
-          garmin.getJson<Activity[]>("/activitylist-service/activities/search/activities", {
-            start,
-            limit,
-            startDate: input.startDate,
-            endDate: input.endDate,
-            activityType: input.activityType,
-            activitySubType: input.activitySubType,
-            excludedActivitySubType: input.excludedActivitySubTypes,
-            eventType: input.eventType,
-            search: input.search,
-            favorite: input.favoritesOnly === undefined ? undefined : input.favoritesOnly ? 1 : 0,
-            minDistance: input.minDistanceMeters,
-            maxDistance: input.maxDistanceMeters,
-            minDuration: input.minDurationSeconds,
-            maxDuration: input.maxDurationSeconds,
-            minElapsedDuration: input.minElapsedSeconds,
-            maxElapsedDuration: input.maxElapsedSeconds,
-            minElevation: input.minElevationGainMeters,
-            maxElevation: input.maxElevationGainMeters,
-            minAvgPower: input.minAvgPowerWatts,
-            upperLatitude: input.boundingBox?.north,
-            lowerLatitude: input.boundingBox?.south,
-            rightLongitude: input.boundingBox?.east,
-            leftLongitude: input.boundingBox?.west,
-            lowerMaxDepth: input.dive?.minMaxDepthCm,
-            upperMaxDepth: input.dive?.maxMaxDepthCm,
-            minBottomTime: input.dive?.minBottomTimeSeconds,
-            maxBottomTime: input.dive?.maxBottomTimeSeconds,
-            decoDive: input.dive?.decompression,
-            requiredField: input.requiredFields,
-            excludeChildren: !input.includeChildren,
-            sortBy: input.sortBy,
-            sortOrder: input.sortOrder,
-          });
+        if (
+          input.startDate &&
+          input.endDate &&
+          input.startDate > input.endDate
+        ) {
+          return error(
+            "startDate must not be after endDate.",
+          );
+        }
+
+        if (
+          input.boundingBox &&
+          input.boundingBox.north <
+            input.boundingBox.south
+        ) {
+          return error(
+            "Invalid geographic bounding box.",
+          );
+        }
+
+        const ranges = [
+          [
+            input.minDistanceMeters,
+            input.maxDistanceMeters,
+          ],
+          [
+            input.minDurationSeconds,
+            input.maxDurationSeconds,
+          ],
+          [
+            input.minElapsedSeconds,
+            input.maxElapsedSeconds,
+          ],
+          [
+            input.minElevationGainMeters,
+            input.maxElevationGainMeters,
+          ],
+          [
+            input.dive?.minMaxDepthCm,
+            input.dive?.maxMaxDepthCm,
+          ],
+          [
+            input.dive?.minBottomTimeSeconds,
+            input.dive?.maxBottomTimeSeconds,
+          ],
+        ];
+
+        for (const [min, max] of ranges) {
+          if (
+            min !== undefined &&
+            max !== undefined &&
+            min > max
+          ) {
+            return error(
+              "A minimum filter value exceeds its maximum.",
+            );
+          }
+        }
+
+        const search = (
+          start: number,
+          limit: number,
+        ) =>
+          garmin.getJson<Activity[]>(
+            "/activitylist-service/activities/search/activities",
+            {
+              start,
+              limit,
+
+              startDate: input.startDate,
+              endDate: input.endDate,
+
+              activityType: input.activityType,
+              activitySubType:
+                input.activitySubType,
+
+              excludedActivitySubType:
+                input.excludedActivitySubTypes,
+
+              eventType: input.eventType,
+              search: input.search,
+
+              favorite:
+                input.favoritesOnly === undefined
+                  ? undefined
+                  : input.favoritesOnly
+                    ? 1
+                    : 0,
+
+              minDistance:
+                input.minDistanceMeters,
+
+              maxDistance:
+                input.maxDistanceMeters,
+
+              minDuration:
+                input.minDurationSeconds,
+
+              maxDuration:
+                input.maxDurationSeconds,
+
+              minElapsedDuration:
+                input.minElapsedSeconds,
+
+              maxElapsedDuration:
+                input.maxElapsedSeconds,
+
+              minElevation:
+                input.minElevationGainMeters,
+
+              maxElevation:
+                input.maxElevationGainMeters,
+
+              minAvgPower:
+                input.minAvgPowerWatts,
+
+              upperLatitude:
+                input.boundingBox?.north,
+
+              lowerLatitude:
+                input.boundingBox?.south,
+
+              rightLongitude:
+                input.boundingBox?.east,
+
+              leftLongitude:
+                input.boundingBox?.west,
+
+              lowerMaxDepth:
+                input.dive?.minMaxDepthCm,
+
+              upperMaxDepth:
+                input.dive?.maxMaxDepthCm,
+
+              minBottomTime:
+                input.dive?.minBottomTimeSeconds,
+
+              maxBottomTime:
+                input.dive?.maxBottomTimeSeconds,
+
+              decoDive:
+                input.dive?.decompression,
+
+              requiredField:
+                input.requiredFields,
+
+              excludeChildren:
+                !input.includeChildren,
+
+              sortBy: input.sortBy,
+              sortOrder: input.sortOrder,
+            },
+          );
 
         if (input.groupBy) {
           const all: Activity[] = [];
-          for (let start = 0; start < MAX_GROUPED_ACTIVITIES; start += PAGE_SIZE) {
-            const page = (await search(start, PAGE_SIZE)) ?? [];
-            all.push(...page);
-            if (page.length < PAGE_SIZE) break;
+
+          for (
+            let start = 0;
+            start < MAX_GROUPED_ACTIVITIES;
+            start += PAGE_SIZE
+          ) {
+            const page =
+              (await search(start, PAGE_SIZE)) ??
+              [];
+
+            if (!Array.isArray(page)) {
+              return error(
+                "Garmin returned an unexpected activity response.",
+              );
+            }
+
+            const remaining =
+              MAX_GROUPED_ACTIVITIES -
+              all.length;
+
+            all.push(
+              ...page
+                .slice(0, remaining)
+                .map(summarizeActivity),
+            );
+
+            if (
+              page.length < PAGE_SIZE ||
+              all.length >= MAX_GROUPED_ACTIVITIES
+            ) {
+              break;
+            }
           }
-          const totals = activityTotals(all.map(summarizeActivity), input.groupBy);
-          const grand = activityTotals(all.map(summarizeActivity), "total").find((row) => row.sport === "all");
-          const capped = all.length >= MAX_GROUPED_ACTIVITIES;
+
+          const totals = activityTotals(
+            all,
+            input.groupBy,
+          );
+
+          const grand = activityTotals(
+            all,
+            "total",
+          ).find((row) => row.sport === "all");
+
+          const capped =
+            all.length >= MAX_GROUPED_ACTIVITIES;
+
           const note =
-            `${all.length} activities in total: ${grand?.distanceKm ?? 0} km, ${grand?.durationHours ?? 0} h.` +
+            `${all.length} activities processed: ` +
+            `${grand?.distanceKm ?? 0} km, ` +
+            `${grand?.durationHours ?? 0} h.` +
             " Periods without activities are not listed." +
-            (capped ? ` Capped at ${MAX_GROUPED_ACTIVITIES} activities: narrow the date range for complete totals.` : "");
+            (
+              capped
+                ? ` Capped at ${MAX_GROUPED_ACTIVITIES} activities. Narrow the date range for complete totals.`
+                : ""
+            );
+
           return jsonResult(totals, { note });
         }
 
-        const rows = (await search(input.start, input.limit)) ?? [];
+        const rows =
+          (await search(
+            input.start,
+            input.limit,
+          )) ?? [];
+
+        if (!Array.isArray(rows)) {
+          return error(
+            "Garmin returned an unexpected activity response.",
+          );
+        }
+
+        const boundedRows = rows.slice(
+          0,
+          input.limit,
+        );
+
+        const nextOffset =
+          input.start + input.limit;
+
         const note =
-          rows.length === input.limit
-            ? `${rows.length} activities (page full; more may exist: call again with start=${input.start + input.limit}).`
-            : `${rows.length} activit${rows.length === 1 ? "y" : "ies"}; no more results.`;
+          boundedRows.length === input.limit
+            ? nextOffset <= MAX_PAGE_OFFSET
+              ? `${boundedRows.length} activities. More may exist: call again with start=${nextOffset}.`
+              : `${boundedRows.length} activities. Pagination limit reached; narrow the date range.`
+            : `${boundedRows.length} activities; no more results.`;
+
         return input.detail === "full"
-          ? jsonResult(rows, { note, omit: ACTIVITY_NOISE })
-          : jsonResult(rows.map(summarizeActivity), { note });
+          ? jsonResult(
+              sanitizeActivityData(boundedRows),
+              { note },
+            )
+          : jsonResult(
+              boundedRows.map(summarizeActivity),
+              { note },
+            );
       }),
   );
 
@@ -215,65 +671,152 @@ export function registerActivityTools({ server, garmin, today }: ToolContext) {
     "garmin_get_activity",
     {
       title: "Get activity details",
+
       description:
-        "Full summary of one activity: metadata, measurements (training effect, load, power, dynamics, temperature…) and split summaries (intervals, run/walk, climbs).",
-      inputSchema: z.object({ activityId }),
-      annotations: { title: "Get activity details", ...READ_ONLY },
+        "Extended activity summary including training effect, load, power, running dynamics, temperature and split summaries. Personal identifiers and location fields are removed.",
+
+      inputSchema: z.object({
+        activityId,
+      }),
+
+      annotations: {
+        title: "Get activity details",
+        ...READ_ONLY,
+      },
     },
+
     ({ activityId }) =>
-      safely(async () => jsonResult(await garmin.getJson(`/activity-service/activity/${activityId}`))),
+      safely(async () => {
+        const data = await garmin.getJson(
+          `/activity-service/activity/${activityId}`,
+        );
+
+        return jsonResult(
+          sanitizeActivityData(data),
+        );
+      }),
   );
 
   server.registerTool(
     "garmin_get_activity_workouts",
     {
       title: "Get activity workouts",
+
       description:
-        "Structured workouts (planned steps and targets) that were performed during an activity. Empty when the activity was not a structured workout.",
-      inputSchema: z.object({ activityId }),
-      annotations: { title: "Get activity workouts", ...READ_ONLY },
+        "Structured workouts, planned steps and targets performed during an activity. Personal identifiers and location fields are removed.",
+
+      inputSchema: z.object({
+        activityId,
+      }),
+
+      annotations: {
+        title: "Get activity workouts",
+        ...READ_ONLY,
+      },
     },
+
     ({ activityId }) =>
-      safely(async () => jsonResult(await garmin.getJson(`/activity-service/activity/${activityId}/workouts`))),
+      safely(async () => {
+        const data = await garmin.getJson(
+          `/activity-service/activity/${activityId}/workouts`,
+        );
+
+        return jsonResult(
+          sanitizeActivityData(data),
+        );
+      }),
   );
 
   server.registerTool(
     "garmin_get_activity_fit",
     {
       title: "Decode activity file",
+
       description:
-        "Download an activity's original FIT file and decode it: sessions, laps, distanceSplits (per-km splits with pace, average HR and ascent, computed from every record; time while the watch was paused is excluded, walk breaks are not; the last split may be shorter), Garmin's own splits (run/walk, intervals), time in zones (seconds per zone, from zone 0 below zone 1; hrZoneHighBoundary gives the bpm limits used), devices and events. Coordinates are in degrees. FIT cadence is per leg: double it for running steps per minute. Set includeRecords for the timeline as a table (elapsedSeconds, distance m, speed m/s, heartRate, cadence, power, altitude m, lat/lon, temperature), evenly downsampled to maxRecords rows.",
+        "Download and decode the original FIT activity file. " +
+        "Returns sessions, laps, computed distance splits, pace, average heart rate, ascent, Garmin splits, time in zones and device information without unique identifiers. " +
+        "Computed splits exclude record gaps longer than 30 seconds; they may differ from Garmin Connect. " +
+        "The last split may be shorter. " +
+        "FIT running cadence is per leg: double it for steps per minute. " +
+        "Set includeRecords for a downsampled timeline containing elapsed seconds, distance, speed, heart rate, cadence, power, altitude and temperature. " +
+        "GPS coordinates and unique device identifiers are not intentionally included.",
+
       inputSchema: z.object({
         activityId,
-        includeRecords: z.boolean().default(false).describe("Include the record timeline as a table."),
+
+        includeRecords: z
+          .boolean()
+          .default(false)
+          .describe(
+            "Include the training timeline as a table.",
+          ),
+
         maxRecords: z
           .number()
           .int()
           .min(10)
           .max(1000)
           .default(200)
-          .describe("Maximum timeline rows when includeRecords is set; the timeline is evenly downsampled."),
+          .describe(
+            "Maximum number of timeline rows.",
+          ),
+
         splitDistanceMeters: z
           .number()
           .int()
           .min(100)
           .max(50_000)
           .default(1000)
-          .describe("Length of distanceSplits: 1000 for kilometres, 1609 for miles."),
+          .describe(
+            "Distance per split: 1000 for kilometres, 1609 for miles.",
+          ),
       }),
-      annotations: { title: "Decode activity file", ...READ_ONLY },
+
+      annotations: {
+        title: "Decode activity file",
+        ...READ_ONLY,
+      },
     },
-    ({ activityId, includeRecords, maxRecords, splitDistanceMeters }) =>
+
+    ({
+      activityId,
+      includeRecords,
+      maxRecords,
+      splitDistanceMeters,
+    }) =>
       safely(async () => {
-        const archive = await garmin.getBytes(`/download-service/files/activity/${activityId}`);
-        const files = unzipActivity(archive).filter(({ name }) => /\.fit$/i.test(name));
-        if (files.length === 0) {
-          return error("The activity file has no FIT data (it may have been imported as GPX or TCX).");
-        }
-        const decoded = files.map(({ name, data }) =>
-          decodeFit(name, data, { includeRecords, maxRecords, splitDistance: splitDistanceMeters }),
+        const archive = await garmin.getBytes(
+          `/download-service/files/activity/${activityId}`,
         );
-        return jsonResult(decoded.length === 1 ? decoded[0] : decoded);
+
+        const files = unzipActivity(archive)
+          .filter(({ name }) =>
+            /\.fit$/i.test(name),
+          );
+
+        if (files.length === 0) {
+          return error(
+            "The activity file contains no FIT data.",
+          );
+        }
+
+        const decoded = files.map(
+          ({ name, data }) =>
+            decodeFit(name, data, {
+              includeRecords,
+              maxRecords,
+              splitDistance:
+                splitDistanceMeters,
+            }),
+        );
+
+        return jsonResult(
+          sanitizeActivityData(
+            decoded.length === 1
+              ? decoded[0]
+              : decoded,
+          ),
+        );
       }),
   );
 
@@ -281,19 +824,55 @@ export function registerActivityTools({ server, garmin, today }: ToolContext) {
     "garmin_get_wellness_activities",
     {
       title: "Get wellness activities",
+
       description:
-        "Wellness activity summaries for a date range (sessions Garmin records as wellness activities rather than workouts), with summary values, time in zones and device metadata.",
+        "Wellness activity summaries for a date range, including summary values and time in zones. Personal identifiers and location fields are removed.",
+
       inputSchema: z.object(dateRange),
-      annotations: { title: "Get wellness activities", ...READ_ONLY },
+
+      annotations: {
+        title: "Get wellness activities",
+        ...READ_ONLY,
+      },
     },
+
     (input) =>
       safely(async () => {
-        const range = resolveRange(today, input, { defaultDays: 30 });
-        if ("error" in range) return error(range.error);
-        // The per-request limit is undocumented; 31 days matches Garmin's other range endpoints.
-        const items = await fetchInWindows(range.start, range.end, 31, (from, to) =>
-          garmin.getJson<unknown[]>(`/wellnessactivity-service/activity/summary/range/${from}/${to}`),
+        const range = resolveRange(
+          today,
+          input,
+          { defaultDays: 30 },
         );
+
+        if ("error" in range) {
+          return error(range.error);
+        }
+
+        const items = await fetchInWindows(
+          range.start,
+          range.end,
+          31,
+          async (from, to) => {
+            const data = await garmin.getJson<
+              unknown[]
+            >(
+              `/wellnessactivity-service/activity/summary/range/${from}/${to}`,
+            );
+
+            if (data === null) return [];
+
+            if (!Array.isArray(data)) {
+              throw new Error(
+                "Invalid wellness response.",
+              );
+            }
+
+            return data.map((item) =>
+              sanitizeActivityData(item),
+            );
+          },
+        );
+
         return jsonResult(items);
       }),
   );
