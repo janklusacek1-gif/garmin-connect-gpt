@@ -23,7 +23,8 @@
   // OAuth clients, grants, tokens and Garmin bearer token.
   "kv_namespaces": [
     {
-      "binding": "OAUTH_KV"
+      "binding": "OAUTH_KV",
+      "id": "c7bf02c15119453b96485fb9c12d03a0"
     }
   ],
 
